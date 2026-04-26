@@ -1,0 +1,145 @@
+version: "3.9"
+
+# =============================================================================
+#  Stark Technology — Quotation & Order Management System
+#  Production docker-compose stack (v1.4)
+#
+#  Services:
+#    db       — PostgreSQL 16
+#    backend  — FastAPI + Uvicorn (Python 3.12)
+#    frontend — React (served by nginx)
+#    proxy    — nginx reverse proxy (HTTP :80 + HTTPS :443)
+#    certbot  — Let's Encrypt certificate issuer + auto-renew loop
+#
+#  To bring up:    docker compose up -d --build
+#  To see logs:    docker compose logs -f
+#  To tear down:   docker compose down
+#  Data volumes:   pgdata (DB), storage (generated quotations),
+#                  letsencrypt (TLS certs), certbot-web (ACME webroot)
+# =============================================================================
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: stark-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       ${POSTGRES_DB:-stark_quotations}
+      POSTGRES_USER:     ${POSTGRES_USER:-stark}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - stark-net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: stark-backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # --- Database ---
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-stark}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-stark_quotations}
+
+      # --- App security ---
+      JWT_SECRET:          ${JWT_SECRET:?JWT_SECRET must be set in .env}
+      JWT_EXPIRE_MINUTES:  ${JWT_EXPIRE_MINUTES:-720}
+      ADMIN_BOOTSTRAP_EMAIL:    ${ADMIN_BOOTSTRAP_EMAIL:-admin@starktechnology.net}
+      ADMIN_BOOTSTRAP_PASSWORD: ${ADMIN_BOOTSTRAP_PASSWORD:?ADMIN_BOOTSTRAP_PASSWORD must be set}
+
+      # --- M365 / Entra ID SSO (optional — leave blank to disable) ---
+      M365_TENANT_ID:     ${M365_TENANT_ID:-}
+      M365_CLIENT_ID:     ${M365_CLIENT_ID:-}
+      M365_CLIENT_SECRET: ${M365_CLIENT_SECRET:-}
+      M365_REDIRECT_URI:  ${M365_REDIRECT_URI:-}
+
+      # --- Microsoft Graph mail sender ---
+      GRAPH_SENDER_UPN:   ${GRAPH_SENDER_UPN:-}
+
+      # --- Company info (shown in UI / emails) ---
+      COMPANY_NAME:     ${COMPANY_NAME:-Stark Technology}
+      COMPANY_WEBSITE:  ${COMPANY_WEBSITE:-https://starktechnology.net}
+
+      # --- CORS ---
+      # When HTTPS is live, FRONTEND_ORIGIN should be https://portal.starktechnology.net
+      FRONTEND_ORIGIN:  ${FRONTEND_ORIGIN:-https://${HOSTNAME}}
+    volumes:
+      - storage:/app/storage
+    networks:
+      - stark-net
+    expose:
+      - "8000"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE: ${VITE_API_BASE:-/api}
+    container_name: stark-frontend
+    restart: unless-stopped
+    networks:
+      - stark-net
+    expose:
+      - "80"
+
+  proxy:
+    image: nginx:1.27-alpine
+    container_name: stark-proxy
+    restart: unless-stopped
+    depends_on:
+      - backend
+      - frontend
+    ports:
+      - "${PUBLIC_HTTP_PORT:-80}:80"
+      - "${PUBLIC_HTTPS_PORT:-443}:443"
+    volumes:
+      # Active nginx config — mounted as a template so ${HOSTNAME} is substituted.
+      - ./nginx/nginx.conf:/etc/nginx/templates/default.conf.template:ro
+      # Certbot webroot (HTTP-01 challenge files)
+      - certbot-web:/var/www/certbot:ro
+      # Let's Encrypt certificates
+      - letsencrypt:/etc/letsencrypt:ro
+    environment:
+      HOSTNAME: ${HOSTNAME:-portal.starktechnology.net}
+    networks:
+      - stark-net
+
+  certbot:
+    image: certbot/certbot:latest
+    container_name: stark-certbot
+    restart: unless-stopped
+    volumes:
+      - letsencrypt:/etc/letsencrypt
+      - certbot-web:/var/www/certbot
+    # Try to renew every 12h; certbot is a no-op when renewal isn't due.
+    # On successful renewal we touch a marker file; the proxy's periodic
+    # `nginx -s reload` (via cron in a real setup, or manual `docker compose
+    # exec proxy nginx -s reload`) picks up the new cert.
+    entrypoint: >
+      sh -c "trap exit TERM;
+             while :; do
+               certbot renew --webroot --webroot-path /var/www/certbot --quiet;
+               sleep 12h & wait $${!};
+             done"
+    networks:
+      - stark-net
+
+volumes:
+  pgdata:
+  storage:
+  letsencrypt:
+  certbot-web:
+
+networks:
+  stark-net:
+    driver: bridge
